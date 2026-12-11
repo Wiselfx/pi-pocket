@@ -11,7 +11,7 @@ import { helloUser } from "./config.ts";
 import { describe, HttpError } from "./errors.ts";
 import { createApi } from "./http/api.ts";
 import { artifact } from "./http/artifacts.ts";
-import { publicArtifactBundle } from "./http/artifact-assets.ts";
+import { publicArtifactBundle } from "./http/artifacts.ts";
 import { appleTouchIcon, iconAddress, iconRoute, manifestFor } from "./http/icon-route.ts";
 import { extensionFile } from "./http/extension-routes.ts";
 import { hookRoute } from "./http/hook-routes.ts";
@@ -50,7 +50,7 @@ function pageFacts(
 
 export function createHandler(options: HttpOptions) {
     const { app } = options;
-    const auth = new Auth(app.config);
+    const auth = new Auth(app.config, app.pushStore);
     const api = createApi(options, auth);
 
     return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {

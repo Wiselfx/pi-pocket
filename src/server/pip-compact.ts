@@ -329,12 +329,6 @@ export class PipCompaction {
         this.#app = app;
     }
 
-    /** A conversation that is gone: nothing of it is remembered here. */
-    forget(id: ConversationId): void {
-        this.#checking.delete(id);
-        this.#failed.delete(id);
-    }
-
     /** The tokens of context above which PiP compacts itself once idle; 0: never sooner than a session. */
     get compactAt(): number {
         return this.#app.config.pipCompactAt ?? PIP_COMPACT_DEFAULT;
@@ -355,13 +349,13 @@ export class PipCompaction {
         compaction: { readonly messages: readonly Message[]; readonly instructions?: string },
         api: HookApi,
         hookContext: Context,
-    ): Promise<{ summary: string } | { decline: true } | undefined> {
+    ): Promise<{ kind: "summary"; summary: string } | { kind: "decline" } | undefined> {
         if (!this.#isPip(api.conversationId)) {
             return undefined;
         }
 
         try {
-            return { summary: await this.#write(compaction, api, hookContext) };
+            return { kind: "summary", summary: await this.#write(compaction, api, hookContext) };
         } catch (error) {
             // Stopped: the compaction ends as aborted, with no summary of anyone's.
             if (hookContext.abortSignal?.aborted === true) {
@@ -378,7 +372,7 @@ export class PipCompaction {
 
             this.#app.log(`PiP's context was not compacted: ${why}`);
 
-            return { decline: true };
+            return { kind: "decline" };
         }
     }
 

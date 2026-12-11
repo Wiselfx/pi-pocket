@@ -1,12 +1,20 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ConfigStore, Role, User } from "./config.ts";
+import { HttpError } from "./errors.ts";
+import type { PushStore } from "./push.ts";
 
+export const PUSH_COOKIE = "pocket_push";
 export const COOKIE = "pocket_auth";
 
 /** How long an invite may last, in minutes: 15 minutes (the default, and always for an owner invite), an hour, a day, or a week. */
 export const INVITE_MINUTES = [15, 60, 24 * 60, 7 * 24 * 60] as const;
 export type InviteMinutes = (typeof INVITE_MINUTES)[number];
+
+/** How long a one-time sign-in link lasts: the desktop app opens its window with it at once. */
+export const SIGN_IN_LINK_MS = 60_000;
+/** One-time sign-in links that may wait at once; a new one ends the oldest. */
+const SIGN_IN_LINKS = 8;
 
 export function parseCookies(header: string | undefined): Record<string, string> {
     const out: Record<string, string> = {};
@@ -55,13 +63,36 @@ export function quickTunnelHost(request: IncomingMessage): string | undefined {
     return /^[a-z0-9-]+\.trycloudflare\.com$/.test(host) ? host : undefined;
 }
 
+export function pushDevice(request: IncomingMessage): string | undefined {
+    return parseCookies(request.headers.cookie)[PUSH_COOKIE];
+}
+
+export function setPushCookie(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: string,
+): void {
+    response.setHeader("set-cookie", cookie(request, PUSH_COOKIE, device));
+}
+
 export function setAuthCookie(
     request: IncomingMessage,
     response: ServerResponse,
     token: string,
+    { clearPush = false }: { clearPush?: boolean } = {},
 ): void {
+    const cookies = [cookie(request, COOKIE, token)];
+
+    if (clearPush) {
+        cookies.push(`${PUSH_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    }
+
+    response.setHeader("set-cookie", cookies.length === 1 ? cookies[0]! : cookies);
+}
+
+function cookie(request: IncomingMessage, name: string, value: string): string {
     const parts = [
-        `${COOKIE}=${encodeURIComponent(token)}`,
+        `${name}=${encodeURIComponent(value)}`,
         "Path=/",
         "HttpOnly",
         "SameSite=Lax",
@@ -69,11 +100,14 @@ export function setAuthCookie(
         ...(isHttps(request) ? ["Secure"] : []),
     ];
 
-    response.setHeader("set-cookie", parts.join("; "));
+    return parts.join("; ");
 }
 
 export function clearAuthCookie(response: ServerResponse): void {
-    response.setHeader("set-cookie", `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    response.setHeader(
+        "set-cookie",
+        [COOKIE, PUSH_COOKIE].map((name) => `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`),
+    );
 }
 
 /**
@@ -86,9 +120,101 @@ export type InviteGrant =
 /** Invites live in `config.json` (by their codes' hashes), so one that lasts a day or a week outlives a restart. */
 export class Auth {
     readonly #config: ConfigStore;
+    /** One-time sign-in links for the owner: the code, and when it ends. Only in memory, so a restart ends them. */
+    readonly #links = new Map<string, number>();
 
-    constructor(config: ConfigStore) {
+    readonly #push?: PushStore;
+
+    constructor(config: ConfigStore, push?: PushStore) {
         this.#config = config;
+        this.#push = push;
+    }
+
+    endBrowserPush(user: User, request: IncomingMessage): void {
+        this.#endDevice(user.id, pushDevice(request));
+    }
+
+    #endDevice(userId: string, device: string | undefined): void {
+        if (this.#push !== undefined) {
+            try {
+                this.#push.revokeDevice(userId, device);
+
+                return;
+            } catch {
+                // A failed push.json write needs the same durable fallback as a failed read.
+            }
+        }
+
+        try {
+            this.#config.revokeUserPush(userId);
+        } catch {
+            throw new HttpError(
+                503,
+                "Could not end this browser's notifications. Try again later.",
+            );
+        }
+    }
+
+    switchBrowser(request: IncomingMessage, next?: { id: string }): boolean {
+        const current = this.user(request);
+
+        if (current !== undefined && current.id !== next?.id) {
+            this.endBrowserPush(current, request);
+
+            return true;
+        }
+
+        if (current === undefined) {
+            // The sign-in cookie may already have expired while the push cookie remains.
+            const device = pushDevice(request);
+
+            if (!device) {
+                return false;
+            }
+
+            const previous = this.#deviceUser(device);
+
+            if (previous !== undefined && previous !== next?.id) {
+                this.#endDevice(previous, device);
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** End a previous account's browser push binding before redeeming a one-time invite. */
+    switchBrowserForInvite(request: IncomingMessage, code: string): boolean {
+        const invite = this.#config.invite(code);
+
+        if (invite === undefined) {
+            return false;
+        }
+
+        const next = invite.role === "owner" ? this.#config.userById(invite.createdBy) : undefined;
+
+        return this.switchBrowser(request, next);
+    }
+
+    #deviceUser(device: string): string | undefined {
+        if (this.#push !== undefined) {
+            try {
+                return this.#push.deviceUser(device);
+            } catch {
+                // An unavailable store is not evidence that the browser has no active subscription.
+            }
+        }
+
+        throw new HttpError(503, "Cannot verify this browser's notifications. Try again later.");
+    }
+
+    requirePushDevice(user: User, request: IncomingMessage, expected: unknown): void {
+        const device = pushDevice(request);
+
+        if (!device || device !== expected || this.#deviceUser(device) !== user.id) {
+            throw new HttpError(409, "This notification is no longer current. Open Pi Pocket.");
+        }
     }
 
     user(request: IncomingMessage): User | undefined {
@@ -189,5 +315,38 @@ export class Auth {
             invite.role,
             invite.session === undefined ? undefined : [invite.session],
         );
+    }
+
+    /**
+     * A one-time sign-in link for the owner, for a window of the desktop app on this machine (docs/desktop-app.md): it
+     * signs a browser in once, within `SIGN_IN_LINK_MS`, so the owner's token never goes on a command line.
+     */
+    createSignInLink(): string {
+        const now = Date.now();
+
+        for (const [code, expiresAt] of this.#links) {
+            if (expiresAt <= now || this.#links.size >= SIGN_IN_LINKS) {
+                this.#links.delete(code);
+            }
+        }
+
+        const code = randomBytes(32).toString("base64url");
+
+        this.#links.set(code, now + SIGN_IN_LINK_MS);
+
+        return code;
+    }
+
+    /** The owner's token for a one-time sign-in link that is still live. The link is gone after this, used or not. */
+    redeemSignInLink(code: string): string | undefined {
+        const expiresAt = this.#links.get(code);
+
+        if (expiresAt === undefined) {
+            return undefined;
+        }
+
+        this.#links.delete(code);
+
+        return expiresAt > Date.now() ? this.#config.ownerToken : undefined;
     }
 }
