@@ -1,0 +1,25 @@
+name: Pack install tarball
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - name: Pack (same shrinkwrap step as publish.yml)
+        run: |
+          cp package-lock.json npm-shrinkwrap.json
+          npm pack --ignore-scripts
+          ls -lh *.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-pocket-tarball
+          path: "*.tgz"
+          retention-days: 7
